@@ -601,7 +601,6 @@ function verifyPassword(password, storedPassword) {
     return crypto.timingSafeEqual(keyBuffer, derivedKey);
 }
 
-const fs = require('fs');
 const createStoresTableSql = `
     CREATE TABLE IF NOT EXISTS stores (
         id INT AUTO_INCREMENT PRIMARY KEY,
@@ -613,18 +612,7 @@ const createStoresTableSql = `
 `;
 db.query(createStoresTableSql, (err) => {
     if (err) console.error('stores 테이블 생성 확인 중 오류:', err.message);
-    else {
-        console.log('stores (매장 회원) 테이블 준비 완료 ✅');
-        // 기존 가입된 계정 DB 초기화 (최초 1회 자동 실행)
-        if (!fs.existsSync('.stores_wiped')) {
-            db.query('TRUNCATE TABLE stores', (err2) => {
-                if (!err2) {
-                    fs.writeFileSync('.stores_wiped', 'wiped');
-                    console.log('기존 회원가입 계정 DB(stores) 초기화 완료 🗑️');
-                }
-            });
-        }
-    }
+    else console.log('stores (매장 회원) 테이블 준비 완료 ✅');
 });
 
 // [회원가입 API] 아이디, 비밀번호(Salt+Scrypt 단방향 해시 암호화), 비밀번호 확인, 매장이름

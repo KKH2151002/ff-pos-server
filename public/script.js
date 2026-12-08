@@ -1,3 +1,33 @@
+// [27주차] 매장별 데이터 격리(Multi-Tenant)를 위한 x-store-id 헤더 자동 주입 래퍼
+const _originalFetch = window.fetch.bind(window);
+window.fetch = function(input, init = {}) {
+    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    if (url.startsWith('/api/')) {
+        const storeRaw = localStorage.getItem('ff_pos_store');
+        if (storeRaw) {
+            try {
+                const store = JSON.parse(storeRaw);
+                if (store && store.id) {
+                    const headers = new Headers(init.headers || {});
+                    headers.set('x-store-id', String(store.id));
+                    init = { ...init, headers };
+                }
+            } catch (e) {}
+        }
+    }
+    return _originalFetch(input, init);
+};
+
+// [27주차] 엑셀(CSV) 내보내기를 위한 현재 리포트 상태 저장
+let currentReportMeta = {
+    mode: 'monthly',
+    modeLabel: '월간 통합 리포트',
+    periodKey: '2025-10',
+    periodLabel: '2025-10',
+    rows: [],
+    totalRevenue: 0
+};
+
 let currentMode = 'inspect';
 let tempItems = []; 
 let isCameraRunning = false;
@@ -70,8 +100,11 @@ window.setMode = function(mode) {
     // [4주차] 알람, 통계 페이지에서는 컨테이너 너비를 확장 (그리드 레이아웃 대응)
     const container = document.querySelector('.container');
     if (container) {
-        if (mode === 'alert' || mode === 'analysis') {
+        if (mode === 'alert' || mode === 'analysis' || mode === 'logs') {
             container.style.maxWidth = '1360px';
+            container.style.width = '96%';
+        } else if (mode === 'inventory') {
+            container.style.maxWidth = '1020px';
             container.style.width = '96%';
         } else {
             container.style.maxWidth = '600px';
@@ -93,10 +126,10 @@ window.setMode = function(mode) {
         document.getElementById('alertSectionPage').classList.add('active');
         manageCamera('stop');
         checkExpiredAlerts();
-    } else if (mode === 'disposed') {
-        document.getElementById('disposedSection').classList.add('active');
+    } else if (mode === 'logs') {
+        document.getElementById('logsSection').classList.add('active');
         manageCamera('stop');
-        updateDisposedList();
+        updateDisposalLogs();
     } else if (mode === 'analysis') {
         document.getElementById('analysisSection').classList.add('active');
         manageCamera('stop');
@@ -106,17 +139,51 @@ window.setMode = function(mode) {
 }
 
 // [조회] 전체 재고 목록 업데이트
+// [조회] 전체 재고 목록 업데이트 (유통기한 연동 30% / 50% 마감할인 상태 배지 및 할인가 표시)
 function updateInventoryList() {
     fetch('/api/inventory').then(res => res.json()).then(data => {
         const list = document.getElementById('inventoryList');
         if (!data || data.length === 0) { 
-            list.innerHTML = '<tr><td colspan="3">재고 없음</td></tr>'; 
+            list.innerHTML = '<tr><td colspan="5">재고 없음</td></tr>'; 
             return; 
         }
         list.innerHTML = data.map(i => {
             const date = new Date(i.expiration_date);
-            const dateStr = `${date.getMonth()+1}/${date.getDate()} ${date.getHours()}시`;
-            return `<tr><td style="text-align:left;">${i.item_name}</td><td>${dateStr}</td><td>${i.quantity}</td></tr>`;
+            const mins = String(date.getMinutes()).padStart(2, '0');
+            const dateStr = `${date.getMonth()+1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${mins}`;
+            const origPrice = Number(i.original_price) || 0;
+            const minsLeft = typeof i.minutes_left === 'number' ? i.minutes_left : Number(i.minutes_left);
+
+            let discountRate = 0;
+            let statusBadge = '<span style="display:inline-block; background:#f1f3f5; color:#555; padding:4px 10px; border-radius:20px; font-weight:bold; font-size:0.84rem; border:1px solid #dee2e6; white-space:nowrap;">⚪ 정상가</span>';
+
+            if (!isNaN(minsLeft) && minsLeft <= 60) {
+                discountRate = 50;
+                statusBadge = '<span style="display:inline-block; background:#fce8e6; color:#c5221f; padding:4px 10px; border-radius:20px; font-weight:bold; font-size:0.84rem; border:1px solid #f5c2c7; white-space:nowrap;">🔴 50% 마감할인</span>';
+            } else if (!isNaN(minsLeft) && minsLeft <= 120) {
+                discountRate = 30;
+                statusBadge = '<span style="display:inline-block; background:#fff3e0; color:#d96b00; padding:4px 10px; border-radius:20px; font-weight:bold; font-size:0.84rem; border:1px solid #ffd599; white-space:nowrap;">🟠 30% 마감할인</span>';
+            }
+
+            let priceHtml = '-';
+            if (origPrice > 0) {
+                if (discountRate > 0) {
+                    const discounted = Math.floor(origPrice * (1 - discountRate / 100));
+                    const priceColor = discountRate === 50 ? '#c5221f' : '#d96b00';
+                    priceHtml = `<span style="text-decoration:line-through; color:#999; font-size:0.84rem; margin-right:6px;">${origPrice.toLocaleString()}원</span><strong style="color:${priceColor};">${discounted.toLocaleString()}원</strong>`;
+                } else {
+                    priceHtml = `<strong>${origPrice.toLocaleString()}원</strong>`;
+                }
+            }
+
+            return `
+                <tr>
+                    <td style="text-align:left; font-weight:bold;">${i.item_name}</td>
+                    <td style="white-space:nowrap;">${dateStr}</td>
+                    <td>${i.quantity}개</td>
+                    <td style="white-space:nowrap;">${priceHtml}</td>
+                    <td>${statusBadge}</td>
+                </tr>`;
         }).join('');
     });
 }
@@ -219,32 +286,6 @@ function checkExpiredAlerts() {
     });
 }
 
-function updateDisposedList() {
-    fetch('/api/disposed').then(res => res.json()).then(data => {
-        const list = document.getElementById('disposedList');
-        if (!data || data.length === 0) { 
-            list.innerHTML = '<tr><td colspan="3">폐기 내역 없음 🗑️</td></tr>'; 
-            return; 
-        }
-
-        // [3주차] 일괄 폐기 버튼 추가
-        const disposeAllBtn = `
-            <div style="text-align: center; margin-bottom: 15px;">
-                <button onclick="disposeAllItems()" style="padding: 12px 20px; background: #343a40; color: white; border: none; border-radius: 8px; font-size: 1.1rem; font-weight: bold; width: 100%; cursor: pointer; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">
-                    🗑️ 알림 목록 일괄 수거 및 폐기 완료
-                </button>
-            </div>
-        `;
-
-        list.innerHTML = disposeAllBtn + data.map(i => {
-
-            const date = new Date(i.expiration_date);
-            const dateStr = `${date.getMonth()+1}/${date.getDate()} ${date.getHours()}시`;
-            return `<tr><td style="text-align:left;">${i.item_name}</td><td>${dateStr}</td><td>${i.quantity}</td></tr>`;
-        }).join('');
-    });
-}
-
 // [추가] 폐기 처리 함수
 window.disposeItem = function(id, itemName) {
     if(!confirm(`'${itemName}' 항목을 폐기 처리하시겠습니까?`)) return;
@@ -309,51 +350,61 @@ function updateAnalysis(dateString) {
 
     fetch('/api/analysis/daily?date=' + dateString).then(res => res.json()).then(data => {
         const list = document.getElementById('analysisList');
-        
         let totalRevenue = 0;
         const labels = [];
         const soldData = [];
         const expiredData = [];
         const revenueData = [];
+        const exportRows = [];
 
-        if (data.length === 0) {
+        if (!data || data.length === 0) {
             list.innerHTML = '<tr><td colspan="5">해당 날짜의 데이터가 없습니다.</td></tr>';
             document.getElementById('totalRevenueDisplay').innerText = '0원';
-            if(barChartInstance) barChartInstance.destroy();
-            if(pieChartInstance) pieChartInstance.destroy();
+            if (barChartInstance) barChartInstance.destroy();
+            if (pieChartInstance) pieChartInstance.destroy();
+            currentReportMeta = { mode: 'daily', modeLabel: '일일 상세 리포트', periodKey: dateString, periodLabel: dateString, rows: [], totalRevenue: 0 };
         } else {
-    
-        // [3주차] 일괄 폐기 버튼 추가
-        const disposeAllBtn = `
-            <div style="text-align: center; margin-bottom: 15px;">
-                <button onclick="disposeAllItems()" style="padding: 12px 20px; background: #343a40; color: white; border: none; border-radius: 8px; font-size: 1.1rem; font-weight: bold; width: 100%; cursor: pointer; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">
-                    🗑️ 알림 목록 일괄 수거 및 폐기 완료
-                </button>
-            </div>
-        `;
-
-        list.innerHTML = disposeAllBtn + data.map(i => {
-
+            list.innerHTML = data.map(i => {
                 const itemRevenue = parseInt(i.total_revenue) || 0;
+                const totalIn = Number(i.total_in) || 0;
+                const soldCnt = Number(i.sold_count) || 0;
+                const expiredCnt = Number(i.expired_count) || 0;
+                const rate = totalIn > 0 ? Number(((soldCnt / totalIn) * 100).toFixed(1)) : 0;
                 totalRevenue += itemRevenue;
-                
-                // 차트 데이터 추가
+
                 labels.push(i.item_name);
-                soldData.push(i.sold_count);
-                expiredData.push(i.expired_count);
+                soldData.push(soldCnt);
+                expiredData.push(expiredCnt);
                 revenueData.push(itemRevenue);
+                exportRows.push({
+                    item_name: i.item_name,
+                    total_in: totalIn,
+                    sold_count: soldCnt,
+                    expired_count: expiredCnt,
+                    sales_rate: rate,
+                    total_revenue: itemRevenue,
+                    recommendation: '-'
+                });
 
                 return `
                 <tr>
-                    <td style="text-align:left;">${i.item_name}</td>
-                    <td>${i.total_in}</td>
-                    <td style="color:blue; font-weight:bold;">${i.sold_count}</td>
-                    <td style="color:red; font-weight:bold;">${i.expired_count}</td>
+                    <td style="text-align:left; font-weight:bold;">${i.item_name}</td>
+                    <td>${totalIn}개</td>
+                    <td style="color:blue; font-weight:bold;">${soldCnt}개</td>
+                    <td style="color:red; font-weight:bold;">${expiredCnt}개</td>
                     <td style="color:#28a745; font-weight:bold;">${itemRevenue.toLocaleString()}원</td>
                 </tr>`;
             }).join('');
-            
-            document.getElementById('totalRevenueDisplay').innerText = `${totalRevenue.toLocaleString()}원`;
+
+            currentReportMeta = {
+                mode: 'daily',
+                modeLabel: '일일 상세 리포트',
+                periodKey: dateString,
+                periodLabel: dateString,
+                rows: exportRows,
+                totalRevenue
+            };
+            document.getElementById('totalRevenueDisplay').innerText = `${totalRevenue.toLocaleString()}원 (${dateString})`;
             renderCharts(labels, soldData, expiredData, revenueData);
         }
     });
@@ -527,7 +578,7 @@ function onScanSuccess(decodedText) {
         .then(res => res.json())
         .then(data => {
             scanBeep.play().catch(e => console.log(e));
-            showToast(data.message.includes('❌') ? `❌ 실패: ${data.message}` : `💸 판매 처리 완료`);
+            showToast(data.message.includes('❌') ? `❌ 실패: ${data.message}` : data.message.replace(/\n/g, ' '));
             isScanning = false;
         })
         .catch(err => {
@@ -800,11 +851,12 @@ window.switchAnalysisView = function(viewMode) {
 window.updateSeasonalAnalysis = function(seasonStr) {
     if (!seasonStr) seasonStr = 'spring';
     const seasonNames = {
-        spring: '🌸 봄 시즌 (3~5월)',
-        summer: '☀️ 여름 시즌 (6~8월)',
-        autumn: '🍂 가을 시즌 (9~11월)',
-        winter: '❄️ 겨울 시즌 (12~2월)'
+        spring: '봄 시즌 (3~5월)',
+        summer: '여름 시즌 (6~8월)',
+        autumn: '가을 시즌 (9~11월)',
+        winter: '겨울 시즌 (12~2월)'
     };
+    const seasonIcons = { spring: '🌸', summer: '☀️', autumn: '🍂', winter: '❄️' };
 
     fetch('/api/analysis/seasonal?season=' + seasonStr).then(res => res.json()).then(data => {
         const list = document.getElementById('analysisList');
@@ -813,12 +865,14 @@ window.updateSeasonalAnalysis = function(seasonStr) {
         const soldData = [];
         const expiredData = [];
         const revenueData = [];
+        const exportRows = [];
 
         if (!data || data.length === 0) {
             list.innerHTML = '<tr><td colspan="7">해당 계절의 데이터가 없습니다.</td></tr>';
             document.getElementById('totalRevenueDisplay').innerText = '0원';
             if (barChartInstance) barChartInstance.destroy();
             if (pieChartInstance) pieChartInstance.destroy();
+            currentReportMeta = { mode: 'seasonal', modeLabel: '계절별 리포트', periodKey: seasonStr, periodLabel: seasonNames[seasonStr] || seasonStr, rows: [], totalRevenue: 0 };
             return;
         }
 
@@ -833,13 +887,27 @@ window.updateSeasonalAnalysis = function(seasonStr) {
             revenueData.push(itemRevenue);
 
             let badge = '';
+            let strategyText = '';
             if (rate >= 82) {
                 badge = '<span style="background:#e6f4ea; color:#1e7e34; padding:4px 8px; border-radius:6px; font-weight:bold; font-size:0.85rem;">🔥 계절 주력 (집중 발주)</span>';
+                strategyText = '계절 주력 (집중 발주)';
             } else if (rate >= 68) {
                 badge = '<span style="background:#fef7e0; color:#b06000; padding:4px 8px; border-radius:6px; font-weight:bold; font-size:0.85rem;">➖ 평시 유지</span>';
+                strategyText = '평시 유지';
             } else {
                 badge = '<span style="background:#fce8e6; color:#c5221f; padding:4px 8px; border-radius:6px; font-weight:bold; font-size:0.85rem;">❄️ 계절 비수기 (발주 축소)</span>';
+                strategyText = '계절 비수기 (발주 축소)';
             }
+
+            exportRows.push({
+                item_name: i.item_name,
+                total_in: Number(i.total_in) || 0,
+                sold_count: Number(i.sold_count) || 0,
+                expired_count: Number(i.expired_count) || 0,
+                sales_rate: rate,
+                total_revenue: itemRevenue,
+                recommendation: strategyText
+            });
 
             return `
             <tr>
@@ -853,7 +921,16 @@ window.updateSeasonalAnalysis = function(seasonStr) {
             </tr>`;
         }).join('');
 
-        document.getElementById('totalRevenueDisplay').innerText = `${totalRevenue.toLocaleString()}원 (${seasonNames[seasonStr] || seasonStr} 누적)`;
+        currentReportMeta = {
+            mode: 'seasonal',
+            modeLabel: '계절별 리포트',
+            periodKey: seasonStr,
+            periodLabel: seasonNames[seasonStr] || seasonStr,
+            rows: exportRows,
+            totalRevenue
+        };
+
+        document.getElementById('totalRevenueDisplay').innerText = `${totalRevenue.toLocaleString()}원 (${seasonIcons[seasonStr] || ''} ${seasonNames[seasonStr] || seasonStr} 누적)`;
         renderCharts(labels, soldData, expiredData, revenueData);
     });
 };
@@ -867,12 +944,14 @@ window.updateMonthlyAnalysis = function(monthStr) {
         const soldData = [];
         const expiredData = [];
         const revenueData = [];
+        const exportRows = [];
 
         if (!data || data.length === 0) {
             list.innerHTML = '<tr><td colspan="7">해당 월의 데이터가 없습니다.</td></tr>';
             document.getElementById('totalRevenueDisplay').innerText = '0원';
             if (barChartInstance) barChartInstance.destroy();
             if (pieChartInstance) pieChartInstance.destroy();
+            currentReportMeta = { mode: 'monthly', modeLabel: '월간 통합 리포트', periodKey: monthStr, periodLabel: monthStr, rows: [], totalRevenue: 0 };
             return;
         }
 
@@ -887,13 +966,27 @@ window.updateMonthlyAnalysis = function(monthStr) {
             revenueData.push(itemRevenue);
 
             let badge = '';
+            let recText = '';
             if (rate >= 80) {
                 badge = '<span style="background:#e6f4ea; color:#1e7e34; padding:4px 8px; border-radius:6px; font-weight:bold; font-size:0.85rem;">🔺 발주 증량 (+30%)</span>';
+                recText = '발주 증량 (+30%)';
             } else if (rate >= 60) {
                 badge = '<span style="background:#fef7e0; color:#b06000; padding:4px 8px; border-radius:6px; font-weight:bold; font-size:0.85rem;">➖ 현행 유지</span>';
+                recText = '현행 유지';
             } else {
                 badge = '<span style="background:#fce8e6; color:#c5221f; padding:4px 8px; border-radius:6px; font-weight:bold; font-size:0.85rem;">🔻 발주 감축 (-50%)</span>';
+                recText = '발주 감축 (-50%)';
             }
+
+            exportRows.push({
+                item_name: i.item_name,
+                total_in: Number(i.total_in) || 0,
+                sold_count: Number(i.sold_count) || 0,
+                expired_count: Number(i.expired_count) || 0,
+                sales_rate: rate,
+                total_revenue: itemRevenue,
+                recommendation: recText
+            });
 
             return `
             <tr>
@@ -907,9 +1000,82 @@ window.updateMonthlyAnalysis = function(monthStr) {
             </tr>`;
         }).join('');
 
+        currentReportMeta = {
+            mode: 'monthly',
+            modeLabel: '월간 통합 리포트',
+            periodKey: monthStr,
+            periodLabel: monthStr,
+            rows: exportRows,
+            totalRevenue
+        };
+
         document.getElementById('totalRevenueDisplay').innerText = `${totalRevenue.toLocaleString()}원 (${monthStr} 누적)`;
         renderCharts(labels, soldData, expiredData, revenueData);
     });
+};
+
+// [27주차] 점주용 통계 리포트 엑셀(CSV) 다운로드 (UTF-8 BOM 적용 한글 호환)
+window.exportAnalysisCSV = function() {
+    if (!currentReportMeta.rows || currentReportMeta.rows.length === 0) {
+        showToast('❌ 다운로드할 통계 데이터가 없습니다.');
+        return;
+    }
+
+    let storeName = '매장';
+    try {
+        const store = JSON.parse(localStorage.getItem('ff_pos_store') || '{}');
+        if (store.storeName) storeName = store.storeName;
+    } catch (e) {}
+
+    const esc = (val) => {
+        const str = String(val === null || val === undefined ? '' : val);
+        return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+
+    const lines = [];
+    lines.push([esc('매장명'), esc(storeName)].join(','));
+    lines.push([esc('리포트 구분'), esc(currentReportMeta.modeLabel)].join(','));
+    lines.push([esc('조회 기간'), esc(currentReportMeta.periodLabel)].join(','));
+    lines.push([esc('총 누적 매출액(원)'), esc(currentReportMeta.totalRevenue)].join(','));
+    lines.push('');
+    lines.push(['상품명', '총 입고(개)', '판매량(개)', '폐기량(개)', '판매율(%)', '매출액(원)', '발주 권고'].map(esc).join(','));
+
+    let sumIn = 0;
+    let sumSold = 0;
+    let sumExpired = 0;
+
+    currentReportMeta.rows.forEach(r => {
+        sumIn += r.total_in;
+        sumSold += r.sold_count;
+        sumExpired += r.expired_count;
+        lines.push([
+            r.item_name,
+            r.total_in,
+            r.sold_count,
+            r.expired_count,
+            r.sales_rate,
+            r.total_revenue,
+            r.recommendation
+        ].map(esc).join(','));
+    });
+
+    const avgRate = sumIn > 0 ? ((sumSold / sumIn) * 100).toFixed(1) : '0.0';
+    lines.push(['합계', sumIn, sumSold, sumExpired, avgRate, currentReportMeta.totalRevenue, '-'].map(esc).join(','));
+
+    // Microsoft Excel 한글 깨짐 방지를 위한 UTF-8 BOM(\uFEFF) 추가
+    const csvContent = '\uFEFF' + lines.join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeStore = storeName.replace(/[\\/:*?"<>|\s]+/g, '_');
+    a.href = url;
+    a.download = `FF_POS_${safeStore}_${currentReportMeta.mode}_${currentReportMeta.periodKey}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+
+    showToast('📥 엑셀(CSV) 리포트가 다운로드되었습니다!');
 };
 
 
@@ -1047,3 +1213,273 @@ function sendPushNotification(itemName, minutesLeft, stage) {
         });
     }
 }
+
+
+// ==========================================
+// [28주차] 폐기 이력(disposal_logs) 조회 · 필터 · TOP3 · CSV 내보내기
+// ==========================================
+let currentLogsMeta = {
+    period: 'all',
+    periodLabel: '전체 기간',
+    search: '',
+    totalCount: 0,
+    logs: []
+};
+
+function formatDateTimeKR(isoStr) {
+    if (!isoStr) return '-';
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return String(isoStr);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
+let selectedWeekRange = { start: '2026-10-11', end: '2026-10-17' }; // 기본값: 2026년 10월 11일(일) ~ 17일(토)
+let logsWeekPickerInstance = null;
+
+function formatYMDLocal(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function getSunSatRange(dateObj) {
+    const day = dateObj.getDay(); // 0=일, 1=월, ..., 6=토
+    const sun = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate() - day);
+    const sat = new Date(sun.getFullYear(), sun.getMonth(), sun.getDate() + 6);
+    return {
+        start: formatYMDLocal(sun),
+        end: formatYMDLocal(sat),
+        startDateObj: sun,
+        endDateObj: sat
+    };
+}
+
+function highlightSelectedWeekDays(fp) {
+    if (!fp || !fp.daysContainer) return;
+    const days = fp.daysContainer.querySelectorAll('.flatpickr-day');
+    days.forEach(el => {
+        el.classList.remove('week-selected-day', 'week-selected-start', 'week-selected-end');
+        if (!el.dateObj) return;
+        const ymd = formatYMDLocal(el.dateObj);
+        if (ymd >= selectedWeekRange.start && ymd <= selectedWeekRange.end) {
+            el.classList.add('week-selected-day');
+            if (ymd === selectedWeekRange.start) el.classList.add('week-selected-start');
+            if (ymd === selectedWeekRange.end) el.classList.add('week-selected-end');
+        }
+    });
+}
+
+function initSundayWeekPicker() {
+    if (logsWeekPickerInstance || typeof flatpickr === 'undefined') return;
+    const inputEl = document.getElementById('logsWeekInput');
+    if (!inputEl) return;
+
+    const koSunLocale = Object.assign({}, (flatpickr.l10ns && flatpickr.l10ns.ko) || {}, { firstDayOfWeek: 0 });
+    logsWeekPickerInstance = flatpickr(inputEl, {
+        locale: koSunLocale,
+        weekNumbers: false, // 왼쪽 주차(40, 41, 42...) 열 숨김
+        defaultDate: '2026-10-15',
+        onReady: function(selectedDates, dateStr, fp) {
+            inputEl.value = `${selectedWeekRange.start} ~ ${selectedWeekRange.end}`;
+            highlightSelectedWeekDays(fp);
+        },
+        onOpen: function(selectedDates, dateStr, fp) {
+            highlightSelectedWeekDays(fp);
+        },
+        onMonthChange: function(selectedDates, dateStr, fp) {
+            setTimeout(() => highlightSelectedWeekDays(fp), 0);
+        },
+        onYearChange: function(selectedDates, dateStr, fp) {
+            setTimeout(() => highlightSelectedWeekDays(fp), 0);
+        },
+        onDayCreate: function(dObj, dStr, fp, dayElem) {
+            const ymd = formatYMDLocal(dayElem.dateObj);
+            if (ymd >= selectedWeekRange.start && ymd <= selectedWeekRange.end) {
+                dayElem.classList.add('week-selected-day');
+                if (ymd === selectedWeekRange.start) dayElem.classList.add('week-selected-start');
+                if (ymd === selectedWeekRange.end) dayElem.classList.add('week-selected-end');
+            }
+            dayElem.addEventListener('mouseenter', () => {
+                const hoverRange = getSunSatRange(dayElem.dateObj);
+                fp.daysContainer.querySelectorAll('.flatpickr-day').forEach(el => {
+                    el.classList.remove('week-hover-day');
+                    if (el.dateObj) {
+                        const ey = formatYMDLocal(el.dateObj);
+                        if (ey >= hoverRange.start && ey <= hoverRange.end) {
+                            el.classList.add('week-hover-day');
+                        }
+                    }
+                });
+            });
+            dayElem.addEventListener('mouseleave', () => {
+                fp.daysContainer.querySelectorAll('.flatpickr-day.week-hover-day').forEach(el => el.classList.remove('week-hover-day'));
+            });
+        },
+        onChange: function(selectedDates, dateStr, fp) {
+            if (!selectedDates || selectedDates.length === 0) return;
+            const range = getSunSatRange(selectedDates[0]);
+            selectedWeekRange = { start: range.start, end: range.end };
+            inputEl.value = `${range.start} ~ ${range.end}`;
+            highlightSelectedWeekDays(fp);
+            updateDisposalLogs();
+        }
+    });
+}
+
+window.onLogsPeriodChange = function() {
+    const period = document.getElementById('logsPeriod')?.value || 'all';
+    const dateInput = document.getElementById('logsDateInput');
+    const weekInput = document.getElementById('logsWeekInput');
+    const monthInput = document.getElementById('logsMonthInput');
+
+    if (dateInput) dateInput.style.display = period === 'daily' ? 'inline-block' : 'none';
+    if (weekInput) weekInput.style.display = period === 'weekly' ? 'inline-block' : 'none';
+    if (monthInput) monthInput.style.display = period === 'monthly' ? 'inline-block' : 'none';
+
+    if (period === 'weekly') {
+        initSundayWeekPicker();
+    }
+
+    updateDisposalLogs();
+};
+
+window.updateDisposalLogs = function() {
+    const periodEl = document.getElementById('logsPeriod');
+    const searchEl = document.getElementById('logsSearch');
+    const period = periodEl ? periodEl.value : 'all';
+    const search = searchEl ? searchEl.value.trim() : '';
+
+    const dateVal = document.getElementById('logsDateInput')?.value || '';
+    const monthVal = document.getElementById('logsMonthInput')?.value || '';
+
+    const params = new URLSearchParams({ period });
+    let periodLabel = '전체 기간';
+    let periodKey = 'all';
+
+    if (period === 'daily' && dateVal) {
+        params.set('date', dateVal);
+        periodLabel = `일별 (${dateVal})`;
+        periodKey = `daily_${dateVal}`;
+    } else if (period === 'weekly' && selectedWeekRange.start && selectedWeekRange.end) {
+        params.set('startDate', selectedWeekRange.start);
+        params.set('endDate', selectedWeekRange.end);
+        periodLabel = `주별 (${selectedWeekRange.start} ~ ${selectedWeekRange.end})`;
+        periodKey = `weekly_${selectedWeekRange.start}_${selectedWeekRange.end}`;
+    } else if (period === 'monthly' && monthVal) {
+        params.set('month', monthVal);
+        periodLabel = `월별 (${monthVal})`;
+        periodKey = `monthly_${monthVal}`;
+    }
+
+    if (search) params.set('search', search);
+
+    fetch('/api/logs?' + params.toString())
+        .then(res => res.json())
+        .then(data => {
+            const logs = Array.isArray(data) ? data : (data.logs || []);
+            const totalCount = Array.isArray(data) ? data.length : (data.totalCount || 0);
+            const topItems = Array.isArray(data) ? [] : (data.topItems || []);
+
+            const totalEl = document.getElementById('logsTotalCount');
+            const topEl = document.getElementById('logsTopItems');
+            const listEl = document.getElementById('logsList');
+
+            if (totalEl) totalEl.innerText = `${totalCount.toLocaleString()}건`;
+
+            if (topEl) {
+                if (topItems.length === 0) {
+                    topEl.innerHTML = '<span style="color:#999;">해당 조건의 폐기 기록이 없습니다.</span>';
+                } else {
+                    const medals = ['🥇', '🥈', '🥉'];
+                    topEl.innerHTML = topItems.map((item, idx) =>
+                        `<span style="display:inline-block; background:#fff3cd; color:#856404; padding:3px 8px; border-radius:6px; font-weight:bold; margin:2px 4px 2px 0; font-size:0.85rem;">${medals[idx] || ''} ${item.item_name} (${item.count}건)</span>`
+                    ).join('');
+                }
+            }
+
+            currentLogsMeta = {
+                period: periodKey,
+                periodLabel,
+                search,
+                totalCount,
+                logs
+            };
+
+            if (!listEl) return;
+            if (logs.length === 0) {
+                listEl.innerHTML = '<tr><td colspan="4" style="color:#888; padding:24px;">조회된 폐기 이력이 없습니다. 🗑️</td></tr>';
+                return;
+            }
+
+            listEl.innerHTML = logs.map((row, idx) => `
+                <tr>
+                    <td style="color:#777; font-size:0.85rem;">${idx + 1}</td>
+                    <td style="white-space:nowrap; font-size:0.9rem;">${formatDateTimeKR(row.disposed_at)}</td>
+                    <td style="text-align:left; font-weight:bold;">${row.item_name}</td>
+                    <td style="font-family:Consolas, monospace; font-size:0.88rem; color:#555;">${row.barcode}</td>
+                </tr>
+            `).join('');
+        })
+        .catch(err => {
+            console.error('폐기 이력 조회 에러:', err);
+            const listEl = document.getElementById('logsList');
+            if (listEl) listEl.innerHTML = '<tr><td colspan="4" style="color:#dc3545;">폐기 이력을 불러오지 못했습니다.</td></tr>';
+        });
+};
+
+window.exportLogsCSV = function() {
+    if (!currentLogsMeta.logs || currentLogsMeta.logs.length === 0) {
+        showToast('❌ 다운로드할 폐기 이력이 없습니다.');
+        return;
+    }
+
+    let storeName = '매장';
+    try {
+        const store = JSON.parse(localStorage.getItem('ff_pos_store') || '{}');
+        if (store.storeName) storeName = store.storeName;
+    } catch (e) {}
+
+    const esc = (val) => {
+        const str = String(val === null || val === undefined ? '' : val);
+        return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+
+    const lines = [];
+    lines.push([esc('매장명'), esc(storeName)].join(','));
+    lines.push([esc('리포트 구분'), esc('폐기 이력 영구 로그 (disposal_logs)')].join(','));
+    lines.push([esc('조회 기간'), esc(currentLogsMeta.periodLabel)].join(','));
+    if (currentLogsMeta.search) {
+        lines.push([esc('검색어'), esc(currentLogsMeta.search)].join(','));
+    }
+    lines.push([esc('총 폐기 건수'), esc(currentLogsMeta.totalCount + '건')].join(','));
+    lines.push('');
+    lines.push(['번호', '폐기 일시', '상품명', '바코드'].map(esc).join(','));
+
+    currentLogsMeta.logs.forEach((row, idx) => {
+        lines.push([
+            idx + 1,
+            formatDateTimeKR(row.disposed_at),
+            row.item_name,
+            // 엑셀에서 18자리 바코드가 지수(2.7E+17)로 깨지지 않도록 텍스트 서식 처리
+            `="${row.barcode}"`
+        ].map(esc).join(','));
+    });
+
+    const csvContent = '\uFEFF' + lines.join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeStore = storeName.replace(/[\\/:*?"<>|\s]+/g, '_');
+    a.href = url;
+    a.download = `FF_POS_${safeStore}_폐기이력_${currentLogsMeta.period}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+
+    showToast('📥 폐기 이력 엑셀(CSV) 파일이 다운로드되었습니다!');
+};

@@ -1,5 +1,6 @@
 const express = require('express');
 const mysql = require('mysql2');
+const crypto = require('crypto');
 const app = express();
 const port = process.env.PORT || 3000;
 
@@ -12,11 +13,11 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.static('public'));
 
-// DB 접속 정보 (Aiven DB) - Connection Pool 사용 (자동 재연결)
+// DB 접속 정보 - Connection Pool 사용 (자동 재연결)
 const db = mysql.createPool({
     host: 'infodb.ansan.ac.kr',
     user: 'i2151002',
-    password: 'khwjstk2@', 
+    password: 'khwjstk2@',
     port: 3306,
     database: 'db2151002_capstone',
     waitForConnections: true,
@@ -26,17 +27,40 @@ const db = mysql.createPool({
 
 console.log('FF POS DB 커넥션 풀 연결 정보 설정됨! 🟢');
 
+// ===============================
+// [27주차] 매장별 데이터 격리(Multi-Tenant) 스키마 자동 마이그레이션 및 헬퍼
+// ===============================
+function getStoreId(req) {
+    const raw =
+        req.headers['x-store-id'] ||
+        req.query.store_id ||
+        (req.body && !Array.isArray(req.body) ? req.body.store_id : null);
+    const parsed = parseInt(raw, 10);
+    return !isNaN(parsed) && parsed > 0 ? parsed : 1;
+}
+
+function ensureStoreColumn(tableName) {
+    db.query(`ALTER TABLE ${tableName} ADD COLUMN store_id INT NOT NULL DEFAULT 1`, (err) => {
+        if (!err) {
+            console.log(`✅ ${tableName} 테이블에 매장 격리용 store_id 컬럼 추가 완료`);
+        } else if (err.errno !== 1060) {
+            console.error(`${tableName} store_id 컬럼 확인 오류:`, err.message);
+        }
+    });
+}
+ensureStoreColumn('inventory');
+ensureStoreColumn('disposal_logs');
 
 // MySQL 형식에 맞는 날짜 변환기 (YYYY-MM-DD HH:mm:ss)
 function getMySQLDateTime(date) {
-    const formatted = date.getFullYear() + '-' + 
-           String(date.getMonth() + 1).padStart(2, '0') + '-' + 
-           String(date.getDate()).padStart(2, '0') + ' ' + 
-           String(date.getHours()).padStart(2, '0') + ':' + 
-           String(date.getMinutes()).padStart(2, '0') + ':00';
+    const formatted =
+        date.getFullYear() + '-' +
+        String(date.getMonth() + 1).padStart(2, '0') + '-' +
+        String(date.getDate()).padStart(2, '0') + ' ' +
+        String(date.getHours()).padStart(2, '0') + ':' +
+        String(date.getMinutes()).padStart(2, '0') + ':00';
     return formatted;
 }
-
 
 // ===============================
 // [기능 1] 바코드 스캔 및 유통기한 계산
@@ -45,7 +69,7 @@ app.post('/api/inspect', (req, res) => {
     const { barcode } = req.body;
 
     // 바코드 규칙에 따라 상품 ID 파싱 (14자리)
-    const itemID = barcode.substring(0, 14); 
+    const itemID = barcode.substring(0, 14);
     const last4 = barcode.slice(-4);
     let hour = parseInt(last4.substring(0, 2));
     let day = parseInt(last4.substring(2, 4));
@@ -83,8 +107,8 @@ app.post('/api/inspect', (req, res) => {
     db.query(sql, [itemID], (err, result) => {
         if (err) return res.status(500).send(err);
 
-        const itemName = (result.length > 0) ? result[0].item_name : "미등록 상품";
-        const expectedQty = (result.length > 0) ? result[0].expected_qty : 0;
+        const itemName = result.length > 0 ? result[0].item_name : "미등록 상품";
+        const expectedQty = result.length > 0 ? result[0].expected_qty : 0;
 
         res.json({
             barcode,
@@ -96,12 +120,12 @@ app.post('/api/inspect', (req, res) => {
     });
 });
 
-
 // ===============================
-// [기능 2] 검수 완료 (재고 저장)
+// [기능 2] 검수 완료 (재고 저장 - 매장별 store_id 분리 저장)
 // ===============================
 app.post('/api/finalize', (req, res) => {
-    const items = req.body;
+    const items = Array.isArray(req.body) ? req.body : req.body.items;
+    const storeId = getStoreId(req);
 
     if (!items || items.length === 0) {
         return res.status(400).json({ message: "데이터가 없습니다." });
@@ -116,14 +140,15 @@ app.post('/api/finalize', (req, res) => {
                 i.itemName,
                 i.expDate,
                 1, // 각각 낱개(1개)로 취급하여 저장
-                'selling'
+                'selling',
+                storeId
             ]);
         }
     });
 
     const sql = `
         INSERT INTO inventory 
-        (barcode, item_name, expiration_date, quantity, status)
+        (barcode, item_name, expiration_date, quantity, status, store_id)
         VALUES ?
     `;
 
@@ -133,50 +158,55 @@ app.post('/api/finalize', (req, res) => {
             return res.status(500).json({ message: "저장 실패", error: err.message });
         }
 
-        console.log("DB 저장 완료 ✅");
+        console.log(`DB 저장 완료 (store_id: ${storeId}) ✅`);
         res.json({ message: "검수 완료! 재고가 성공적으로 저장되었습니다." });
     });
 });
 
-
 // ===============================
-// [기능 3] 전체 재고 조회
+// [기능 3] 전체 재고 조회 (매장별 분리 + 정가 및 마감할인 잔여시간 포함)
 // ===============================
 app.get('/api/inventory', (req, res) => {
+    const storeId = getStoreId(req);
+    const currentTime = getMySQLDateTime(new Date());
     const sql = `
-        SELECT * FROM inventory 
-        WHERE status = 'selling' 
-        ORDER BY expiration_date ASC
+        SELECT i.*,
+               IFNULL(p.price, 0) as original_price,
+               TIMESTAMPDIFF(MINUTE, ?, i.expiration_date) as minutes_left
+        FROM inventory i
+        LEFT JOIN products_master p ON SUBSTRING(i.barcode, 1, 14) = p.item_id
+        WHERE i.status = 'selling' AND i.store_id = ?
+        ORDER BY i.expiration_date ASC
     `;
 
-    db.query(sql, (err, rows) => {
+    db.query(sql, [currentTime, storeId], (err, rows) => {
         if (err) return res.status(500).send(err);
         res.json(rows);
     });
 });
 
-
 // ===============================
-// [기능 9] 폐기 내역 조회
+// [기능 9] 폐기 내역 조회 (매장별 분리)
 // ===============================
 app.get('/api/disposed', (req, res) => {
+    const storeId = getStoreId(req);
     const sql = `
         SELECT * FROM inventory 
-        WHERE status = 'expired' 
+        WHERE status = 'expired' AND store_id = ?
         ORDER BY expiration_date DESC
     `;
 
-    db.query(sql, (err, rows) => {
+    db.query(sql, [storeId], (err, rows) => {
         if (err) return res.status(500).send(err);
         res.json(rows);
     });
 });
 
-
 // ===============================
-// [기능 4] 폐기 알림 (1시간 이내 대상)
+// [기능 4] 폐기 알림 (매장별 분리)
 // ===============================
 app.get('/api/alerts', (req, res) => {
+    const storeId = getStoreId(req);
     const now = new Date();
     const currentTime = getMySQLDateTime(now);
 
@@ -184,38 +214,39 @@ app.get('/api/alerts', (req, res) => {
         SELECT *,
         TIMESTAMPDIFF(MINUTE, ?, expiration_date) as minutes_left
         FROM inventory 
-        WHERE status = 'selling' 
+        WHERE status = 'selling' AND store_id = ?
         AND expiration_date <= DATE_ADD(?, INTERVAL 3 HOUR)
         ORDER BY expiration_date ASC
     `;
 
-    db.query(sql, [currentTime, currentTime], (err, rows) => {
+    db.query(sql, [currentTime, storeId, currentTime], (err, rows) => {
         if (err) return res.status(500).send(err);
         res.json(rows);
     });
 });
 
-
 // ===============================
-// [기능 8] 상품 폐기 등록
+// [기능 8] 상품 폐기 등록 (매장별 분리 + 로그 이관)
 // ===============================
 app.post('/api/dispose', (req, res) => {
     const { id } = req.body;
+    const storeId = getStoreId(req);
 
     const sql = `
         UPDATE inventory 
         SET status = 'expired' 
         WHERE id = ? 
         AND status = 'selling'
+        AND store_id = ?
     `;
 
-    db.query(sql, [id], (err, result) => {
+    db.query(sql, [id, storeId], (err, result) => {
         if (err) return res.status(500).send(err);
-        
-        // [4주차] 로깅(History) 저장
+
+        // [4주차/27주차] 로깅(History) 저장 (store_id 포함)
         if (result.affectedRows > 0) {
-            const logSql = `INSERT INTO disposal_logs (inventory_id, item_name, barcode) SELECT id, item_name, barcode FROM inventory WHERE id = ?`;
-            db.query(logSql, [id], (err2) => {
+            const logSql = `INSERT INTO disposal_logs (inventory_id, item_name, barcode, store_id) SELECT id, item_name, barcode, store_id FROM inventory WHERE id = ? AND store_id = ?`;
+            db.query(logSql, [id, storeId], (err2) => {
                 if (err2) console.error('로그 저장 에러:', err2);
             });
         }
@@ -227,10 +258,11 @@ app.post('/api/dispose', (req, res) => {
 });
 
 // ===============================
-// [3/4주차] 일괄 폐기 처리 및 로깅 (Batch Dispose)
+// [3/4/27주차] 일괄 폐기 처리 및 로깅 (Batch Dispose - 매장별 분리)
 // ===============================
 app.post('/api/dispose-all', (req, res) => {
     const { ids } = req.body;
+    const storeId = getStoreId(req);
     if (!ids || ids.length === 0) {
         return res.json({ message: "폐기할 상품이 없습니다." });
     }
@@ -240,15 +272,16 @@ app.post('/api/dispose-all', (req, res) => {
         SET status = 'expired' 
         WHERE id IN (?) 
         AND status = 'selling'
+        AND store_id = ?
     `;
 
-    db.query(sql, [ids], (err, result) => {
+    db.query(sql, [ids, storeId], (err, result) => {
         if (err) return res.status(500).send(err);
-        
-        // [4주차] 다중 로깅(History) 저장
+
+        // [4주차/27주차] 다중 로깅(History) 저장 (store_id 포함)
         if (result.affectedRows > 0) {
-            const logSql = `INSERT INTO disposal_logs (inventory_id, item_name, barcode) SELECT id, item_name, barcode FROM inventory WHERE id IN (?)`;
-            db.query(logSql, [ids], (err2) => {
+            const logSql = `INSERT INTO disposal_logs (inventory_id, item_name, barcode, store_id) SELECT id, item_name, barcode, store_id FROM inventory WHERE id IN (?) AND store_id = ?`;
+            db.query(logSql, [ids, storeId], (err2) => {
                 if (err2) console.error('일괄 로그 저장 에러:', err2);
             });
         }
@@ -260,21 +293,24 @@ app.post('/api/dispose-all', (req, res) => {
 });
 
 // ===============================
+// [기능 5] 상품 판매 (자동 마감할인 POS - 매장별 분리)
+// ===============================
 app.post('/api/sale', (req, res) => {
     const { barcode } = req.body;
+    const storeId = getStoreId(req);
 
-    // 1. 유통기한이 가장 임박한 상품 1개 조회 및 원가 가져오기
+    // 1. 해당 매장의 유통기한이 가장 임박한 상품 1개 조회 및 원가 가져오기
     const selectSql = `
         SELECT i.id, i.expiration_date, i.item_name, p.price,
                TIMESTAMPDIFF(MINUTE, NOW(), i.expiration_date) as minutes_left
         FROM inventory i
         LEFT JOIN products_master p ON SUBSTRING(i.barcode, 1, 14) = p.item_id
-        WHERE i.barcode = ? AND i.status = 'selling'
+        WHERE i.barcode = ? AND i.status = 'selling' AND i.store_id = ?
         ORDER BY i.expiration_date ASC
         LIMIT 1
     `;
 
-    db.query(selectSql, [barcode], (err, rows) => {
+    db.query(selectSql, [barcode, storeId], (err, rows) => {
         if (err) return res.status(500).send(err);
         if (rows.length === 0) {
             return res.json({ success: false, message: "판매 가능한 재고가 없습니다. ❌" });
@@ -300,12 +336,12 @@ app.post('/api/sale', (req, res) => {
         const updateSql = `
             UPDATE inventory 
             SET status = 'sold', sale_price = ?
-            WHERE id = ?
+            WHERE id = ? AND store_id = ?
         `;
 
-        db.query(updateSql, [salePrice, item.id], (err, result) => {
+        db.query(updateSql, [salePrice, item.id, storeId], (err) => {
             if (err) return res.status(500).send(err);
-            
+
             let msg = `[정상결제] ${item.item_name}\n결제 금액: ${salePrice}원`;
             if (discountRate > 0) {
                 msg = `🎉 마감할인 ${discountRate}% 자동 적용!\n[${item.item_name}]\n원가: ${originalPrice}원 ➔ 결제가: ${salePrice}원`;
@@ -316,12 +352,11 @@ app.post('/api/sale', (req, res) => {
     });
 });
 
-
 // ===============================
-// [기능 6] 판매 실적 분석 (수량 집계 오류 수정본)
+// [기능 6] 판매 실적 분석 (매장별 분리)
 // ===============================
 app.get('/api/analysis', (req, res) => {
-    // COUNT(*) 대신 SUM(quantity)를 사용하여 실제 입고/판매 수량을 정확히 집계합니다.
+    const storeId = getStoreId(req);
     const sql = `
         SELECT 
             item_name,
@@ -332,12 +367,13 @@ app.get('/api/analysis', (req, res) => {
                 / SUM(quantity)) * 100, 1
             ) as sales_rate
         FROM inventory
+        WHERE store_id = ?
         GROUP BY item_name
         HAVING total_in > 0
         ORDER BY sales_rate DESC
     `;
 
-    db.query(sql, (err, rows) => {
+    db.query(sql, [storeId], (err, rows) => {
         if (err) {
             console.error("분석 쿼리 에러:", err);
             return res.status(500).send(err);
@@ -346,13 +382,13 @@ app.get('/api/analysis', (req, res) => {
     });
 });
 
-
 // ===============================
-// [기능 10] 일일 판매 실적 조회
+// [기능 10] 일일 판매 실적 조회 (매장별 분리)
 // ===============================
 app.get('/api/analysis/daily', (req, res) => {
     const targetDate = req.query.date;
-    if(!targetDate) return res.status(400).json({message: "date 파라미터가 필요합니다."});
+    const storeId = getStoreId(req);
+    if (!targetDate) return res.status(400).json({ message: "date 파라미터가 필요합니다." });
 
     const sql = `
         SELECT 
@@ -362,45 +398,46 @@ app.get('/api/analysis/daily', (req, res) => {
             SUM(CASE WHEN status = 'expired' AND DATE(updated_at) = ? THEN quantity ELSE 0 END) as expired_count,
             SUM(CASE WHEN status = 'sold' AND DATE(updated_at) = ? THEN sale_price ELSE 0 END) as total_revenue
         FROM inventory
-        WHERE DATE(created_at) = ? OR DATE(updated_at) = ?
+        WHERE store_id = ? AND (DATE(created_at) = ? OR DATE(updated_at) = ?)
         GROUP BY item_name
     `;
-    db.query(sql, [targetDate, targetDate, targetDate, targetDate, targetDate, targetDate], (err, rows) => {
+    db.query(sql, [targetDate, targetDate, targetDate, targetDate, storeId, targetDate, targetDate], (err, rows) => {
         if (err) return res.status(500).send(err);
         res.json(rows);
     });
 });
 
 // ===============================
-// [기능 11] AI 스마트 발주 추천 및 로스 경고
+// [기능 11] AI 스마트 발주 추천 및 로스 경고 (매장별 분리)
 // ===============================
 app.get('/api/recommendation', (req, res) => {
+    const storeId = getStoreId(req);
     const warnings = [];
 
     // 1. 내일이 공휴일인지 확인
     const holidayCheckSql = `SELECT holiday_name FROM holidays WHERE holiday_date = DATE_ADD(CURDATE(), INTERVAL 1 DAY)`;
-    
+
     db.query(holidayCheckSql, (err, holidayRes) => {
         if (err) return res.status(500).send(err);
-        
+
         let tomorrowHoliday = null;
         if (holidayRes.length > 0) {
             tomorrowHoliday = holidayRes[0].holiday_name;
         }
 
-        // 2. 과거 공휴일 폐기 데이터 조회
+        // 2. 과거 공휴일 폐기 데이터 조회 (해당 매장 기준)
         const holidayExpiredSql = `
             SELECT i.item_name, SUM(i.quantity) as holiday_expired
             FROM inventory i
             JOIN holidays h ON DATE(i.updated_at) = h.holiday_date
-            WHERE i.status = 'expired'
+            WHERE i.status = 'expired' AND i.store_id = ?
             GROUP BY i.item_name
             HAVING holiday_expired >= 1
         `;
 
-        db.query(holidayExpiredSql, (err, hRows) => {
+        db.query(holidayExpiredSql, [storeId], (err, hRows) => {
             if (err) return res.status(500).send(err);
-            
+
             if (tomorrowHoliday) {
                 hRows.forEach(row => {
                     warnings.push({
@@ -410,21 +447,21 @@ app.get('/api/recommendation', (req, res) => {
                 });
             }
 
-            // 3. 기존 요일별 폐기 데이터 조회
+            // 3. 기존 요일별 폐기 데이터 조회 (해당 매장 기준)
             const weekdaySql = `
                 SELECT 
                     item_name,
                     DAYOFWEEK(updated_at) as day_of_week,
                     SUM(quantity) as total_expired
                 FROM inventory
-                WHERE status = 'expired'
+                WHERE status = 'expired' AND store_id = ?
                 GROUP BY item_name, day_of_week
                 ORDER BY total_expired DESC
             `;
 
-            db.query(weekdaySql, (err, wRows) => {
+            db.query(weekdaySql, [storeId], (err, wRows) => {
                 if (err) return res.status(500).send(err);
-                
+
                 const dayNames = ['-', '일', '월', '화', '수', '목', '금', '토'];
                 wRows.forEach(row => {
                     if (row.total_expired >= 1) {
@@ -434,13 +471,12 @@ app.get('/api/recommendation', (req, res) => {
                         });
                     }
                 });
-                
+
                 res.json(warnings);
             });
         });
     });
 });
-
 
 // ===============================
 // [기능 12] 전체 공휴일 목록 조회 (달력 UI 표시용)
@@ -448,17 +484,15 @@ app.get('/api/recommendation', (req, res) => {
 app.get('/api/holidays', (req, res) => {
     db.query("SELECT holiday_date FROM holidays", (err, rows) => {
         if (err) return res.status(500).send(err);
-        
-        // 날짜를 YYYY-MM-DD 형태의 문자열 배열로 변환
+
         const holidayDates = rows.map(r => {
             const d = new Date(r.holiday_date);
-            return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
         });
-        
+
         res.json(holidayDates);
     });
 });
-
 
 // ===============================
 // [기능 7] 서버/DB 시간 동기화 확인용
@@ -473,25 +507,99 @@ app.get('/api/db-time', (req, res) => {
     });
 });
 
+// ISO 주차 문자열('YYYY-Www')을 해당 주의 월요일~일요일 범위로 변환하는 헬퍼
+function getISOWeekRange(weekStr) {
+    const match = /^(\d{4})-W(\d{2})$/.exec(weekStr || '');
+    if (!match) return null;
+    const year = parseInt(match[1], 10);
+    const week = parseInt(match[2], 10);
+    const jan4 = new Date(Date.UTC(year, 0, 4));
+    const jan4Day = jan4.getUTCDay() || 7; // 월=1 .. 일=7
+    const week1Monday = new Date(jan4);
+    week1Monday.setUTCDate(jan4.getUTCDate() - jan4Day + 1);
+    const start = new Date(week1Monday);
+    start.setUTCDate(week1Monday.getUTCDate() + (week - 1) * 7);
+    const end = new Date(start);
+    end.setUTCDate(start.getUTCDate() + 6);
+    const fmt = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    return { start: `${fmt(start)} 00:00:00`, end: `${fmt(end)} 23:59:59` };
+}
 
-app.listen(port, () => {
-    console.log(`FF POS 서버 실행 중: http://localhost:${port}`);
-});
 // ===============================
-// [4주차] 로깅(History) 조회 API
+// [4/27/28주차] 폐기 이력(disposal_logs) 일별·주별·월별 조회 · 필터 · TOP3 집계 API (매장별 분리)
 // ===============================
 app.get('/api/logs', (req, res) => {
-    const sql = `
-        SELECT * FROM disposal_logs 
-        ORDER BY disposed_at DESC 
-        LIMIT 50
+    const storeId = getStoreId(req);
+    const period = req.query.period || 'all'; // all, daily, weekly, monthly
+    const dateVal = (req.query.date || '').trim();
+    const weekVal = (req.query.week || '').trim();
+    const startDate = (req.query.startDate || '').trim();
+    const endDate = (req.query.endDate || '').trim();
+    const monthVal = (req.query.month || '').trim();
+    const search = (req.query.search || '').trim();
+
+    const whereClauses = ['store_id = ?'];
+    const params = [storeId];
+
+    if (period === 'daily' && dateVal) {
+        whereClauses.push('DATE(disposed_at) = ?');
+        params.push(dateVal);
+    } else if (period === 'weekly') {
+        if (startDate && endDate) {
+            whereClauses.push('disposed_at >= ? AND disposed_at <= ?');
+            params.push(`${startDate} 00:00:00`, `${endDate} 23:59:59`);
+        } else if (weekVal) {
+            const range = getISOWeekRange(weekVal);
+            if (range) {
+                whereClauses.push('disposed_at >= ? AND disposed_at <= ?');
+                params.push(range.start, range.end);
+            }
+        }
+    } else if (period === 'monthly' && monthVal) {
+        whereClauses.push("DATE_FORMAT(disposed_at, '%Y-%m') = ?");
+        params.push(monthVal);
+    }
+
+    if (search) {
+        whereClauses.push('(item_name LIKE ? OR barcode LIKE ?)');
+        const likeTerm = `%${search}%`;
+        params.push(likeTerm, likeTerm);
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+
+    const listSql = `
+        SELECT id, inventory_id, item_name, barcode, disposed_at
+        FROM disposal_logs
+        WHERE ${whereSql}
+        ORDER BY disposed_at DESC
+        LIMIT 300
     `;
-    db.query(sql, (err, rows) => {
+    const countSql = `SELECT COUNT(*) as totalCount FROM disposal_logs WHERE ${whereSql}`;
+    const topSql = `
+        SELECT item_name, COUNT(*) as count
+        FROM disposal_logs
+        WHERE ${whereSql}
+        GROUP BY item_name
+        ORDER BY count DESC
+        LIMIT 3
+    `;
+
+    db.query(listSql, params, (err, logs) => {
         if (err) return res.status(500).send(err);
-        res.json(rows);
+        db.query(countSql, params, (err2, countRows) => {
+            if (err2) return res.status(500).send(err2);
+            db.query(topSql, params, (err3, topItems) => {
+                if (err3) return res.status(500).send(err3);
+                res.json({
+                    logs,
+                    totalCount: countRows && countRows[0] ? Number(countRows[0].totalCount) : logs.length,
+                    topItems: topItems || []
+                });
+            });
+        });
     });
 });
-
 
 // 2026-01 ~ 2026-10 시계열 데이터 자동 시딩 보장 헬퍼
 let seedingPromise = null;
@@ -514,10 +622,11 @@ function ensure2026DataSeeded(callback) {
 }
 
 // ===============================
-// [5주차] 월간(기간별) 실적 분석 및 발주 개편 추천 API
+// [20~27주차] 월간(기간별) 실적 분석 및 발주 개편 추천 API (매장별 분리)
 // ===============================
 app.get('/api/analysis/monthly', (req, res) => {
-    const targetMonth = req.query.month || '2025-10'; // YYYY-MM
+    const targetMonth = req.query.month || '2025-10';
+    const storeId = getStoreId(req);
 
     ensure2026DataSeeded(() => {
         const sql = `
@@ -529,12 +638,12 @@ app.get('/api/analysis/monthly', (req, res) => {
                 ROUND(SUM(CASE WHEN status = 'sold' THEN quantity ELSE 0 END) / SUM(quantity) * 100, 1) as sales_rate,
                 SUM(CASE WHEN status = 'sold' THEN IFNULL(sale_price, 0) ELSE 0 END) as total_revenue
             FROM inventory
-            WHERE DATE_FORMAT(created_at, '%Y-%m') = ?
+            WHERE store_id = ? AND DATE_FORMAT(created_at, '%Y-%m') = ?
             GROUP BY item_name
             HAVING total_in > 0
             ORDER BY sales_rate DESC, sold_count DESC
         `;
-        db.query(sql, [targetMonth], (err, rows) => {
+        db.query(sql, [storeId, targetMonth], (err, rows) => {
             if (err) return res.status(500).send(err);
             res.json(rows);
         });
@@ -542,10 +651,11 @@ app.get('/api/analysis/monthly', (req, res) => {
 });
 
 // ===============================
-// [6~7주차] 1년(4계절) 계절별 인기/비인기 통계 및 발주 전략 API
+// [22~27주차] 1년(4계절) 계절별 인기/비인기 통계 및 발주 전략 API (매장별 분리)
 // ===============================
 app.get('/api/analysis/seasonal', (req, res) => {
-    const season = req.query.season || 'spring'; // spring, summer, autumn, winter
+    const season = req.query.season || 'spring';
+    const storeId = getStoreId(req);
     let months = [3, 4, 5];
     if (season === 'summer') months = [6, 7, 8];
     else if (season === 'autumn') months = [9, 10, 11];
@@ -561,14 +671,15 @@ app.get('/api/analysis/seasonal', (req, res) => {
                 ROUND(SUM(CASE WHEN status = 'sold' THEN quantity ELSE 0 END) / SUM(quantity) * 100, 1) as sales_rate,
                 SUM(CASE WHEN status = 'sold' THEN IFNULL(sale_price, 0) ELSE 0 END) as total_revenue
             FROM inventory
-            WHERE created_at >= '2025-10-01 00:00:00' 
+            WHERE store_id = ?
+              AND created_at >= '2025-10-01 00:00:00' 
               AND created_at <= '2026-10-31 23:59:59'
               AND MONTH(created_at) IN (?)
             GROUP BY item_name
             HAVING total_in > 0
             ORDER BY sales_rate DESC, sold_count DESC
         `;
-        db.query(sql, [months], (err, rows) => {
+        db.query(sql, [storeId, months], (err, rows) => {
             if (err) return res.status(500).send(err);
             res.json(rows);
         });
@@ -579,10 +690,8 @@ app.get('/api/analysis/seasonal', (req, res) => {
 ensure2026DataSeeded(() => {});
 
 // ===============================
-// [매장별 로그인 및 회원가입 기능 - Salt + Scrypt 단방향 암호화 적용]
+// [23~27주차] 매장별 로그인 및 회원가입 기능 - Salt + Scrypt 단방향 암호화 적용
 // ===============================
-const crypto = require('crypto');
-
 function hashPassword(password) {
     const salt = crypto.randomBytes(16).toString('hex');
     const derivedKey = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -591,7 +700,6 @@ function hashPassword(password) {
 
 function verifyPassword(password, storedPassword) {
     if (!storedPassword) return false;
-    // 기존에 평문으로 저장된 계정이 있다면 호환 처리
     if (!storedPassword.includes(':')) {
         return password === storedPassword;
     }
@@ -627,7 +735,6 @@ app.post('/api/auth/register', (req, res) => {
     }
 
     const encryptedPassword = hashPassword(password);
-    // 새로 가입하거나, 시연 영상 재촬영 시 동일 아이디로 다시 가입해도 덮어써서 새로 가입되도록 처리
     const insertSql = `
         INSERT INTO stores (username, password, store_name) 
         VALUES (?, ?, ?)
@@ -635,15 +742,37 @@ app.post('/api/auth/register', (req, res) => {
     `;
     db.query(insertSql, [username, encryptedPassword, storeName], (err2) => {
         if (err2) return res.status(500).json({ success: false, message: '회원가입 저장 중 오류가 발생했습니다.' });
-        res.json({
-            success: true,
-            message: '매장 회원가입이 완료되었습니다!',
-            user: { username, storeName }
+
+        db.query('SELECT id, username, store_name FROM stores WHERE username = ? LIMIT 1', [username], (err3, rows) => {
+            if (err3 || !rows || rows.length === 0) {
+                return res.json({
+                    success: true,
+                    message: '매장 회원가입이 완료되었습니다!',
+                    user: { username, storeName }
+                });
+            }
+            const registered = rows[0];
+            // 최초 등록된 1호 매장이 id !== 1인 경우 기존 1년치 기본 시뮬레이션 데이터(store_id=1)를 자동 연결
+            db.query('SELECT COUNT(*) as total FROM stores', (err4, countRows) => {
+                if (!err4 && countRows && countRows[0].total === 1 && registered.id !== 1) {
+                    db.query('UPDATE inventory SET store_id = ? WHERE store_id = 1', [registered.id], () => {});
+                    db.query('UPDATE disposal_logs SET store_id = ? WHERE store_id = 1', [registered.id], () => {});
+                }
+                res.json({
+                    success: true,
+                    message: '매장 회원가입이 완료되었습니다!',
+                    user: {
+                        id: registered.id,
+                        username: registered.username,
+                        storeName: registered.store_name
+                    }
+                });
+            });
         });
     });
 });
 
-// [로그인 API] 아이디 조회 후 암호화 해시 대조 및 매장이름 반환
+// [로그인 API] 아이디 조회 후 암호화 해시 대조 및 매장이름·매장ID 반환
 app.post('/api/auth/login', (req, res) => {
     const { username, password } = req.body;
 
@@ -663,7 +792,6 @@ app.post('/api/auth/login', (req, res) => {
             return res.status(401).json({ success: false, message: '아이디 또는 비밀번호가 올바르지 않습니다.' });
         }
 
-        // 만약 기존 평문 계정이었다면 로그인 성공 시 자동으로 암호화 해시로 DB 업그레이드
         if (!store.password.includes(':')) {
             const upgradedHash = hashPassword(password);
             db.query(`UPDATE stores SET password = ? WHERE id = ?`, [upgradedHash, store.id], () => {});
@@ -681,6 +809,6 @@ app.post('/api/auth/login', (req, res) => {
     });
 });
 
-
-
-
+app.listen(port, () => {
+    console.log(`FF POS 서버 실행 중: http://localhost:${port}`);
+});

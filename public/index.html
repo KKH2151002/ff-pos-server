@@ -11,8 +11,23 @@
     <script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/ko.js"></script>
     <style>
         body { font-family: 'Pretendard', sans-serif; background: #f8f9fa; margin: 0; padding: 0; color: #333; overflow-x: hidden; }
-        header { background: white; padding: 15px; display: flex; align-items: center; box-shadow: 0 2px 5px rgba(0,0,0,0.05); position: sticky; top: 0; z-index: 100; }
-        .menu-toggle { background: none; border: none; font-size: 1.5rem; cursor: pointer; padding: 5px 10px; color: #555; }
+        header { background: white; padding: 12px 15px; display: flex; align-items: center; justify-content: space-between; box-shadow: 0 2px 5px rgba(0,0,0,0.05); position: sticky; top: 0; z-index: 100; gap: 8px; }
+        .menu-toggle { background: none; border: none; font-size: 1.5rem; cursor: pointer; padding: 4px 8px; color: #555; flex-shrink: 0; }
+        /* [28주차] 모바일 상단 헤더 한 줄 정렬 및 반응형 최적화 */
+        .header-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+        .header-title { font-weight: bold; white-space: nowrap; font-size: 1rem; }
+        .header-store-badge { background: #e7f1ff; color: #0066cc; padding: 5px 10px; border-radius: 20px; font-weight: bold; font-size: 0.85rem; border: 1px solid #b6d4fe; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
+        .header-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+        .header-btn { border: none; padding: 6px 11px; border-radius: 8px; font-size: 0.84rem; font-weight: bold; cursor: pointer; white-space: nowrap; transition: 0.2s; }
+        .header-btn.logout { background: #f1f3f5; color: #555; border: 1px solid #ddd; }
+        @media (max-width: 520px) {
+            header { padding: 10px 8px; gap: 4px; }
+            .menu-toggle { font-size: 1.3rem; padding: 4px 6px; }
+            .header-title { font-size: 0.84rem; }
+            .header-store-badge { font-size: 0.74rem; padding: 4px 7px; max-width: 88px; }
+            .header-btn { font-size: 0.74rem; padding: 5px 7px; }
+            .header-actions { gap: 4px; }
+        }
         .sidebar { position: fixed; top: 0; left: -280px; width: 280px; height: 100%; background: white; box-shadow: 5px 0 15px rgba(0,0,0,0.1); transition: 0.3s ease; z-index: 1001; padding-top: 20px; }
         .sidebar.active { left: 0; }
         .sidebar-item { width: 90%; margin: 5px auto; padding: 15px; border: none; border-radius: 10px; background: transparent; text-align: left; font-size: 1rem; color: #555; cursor: pointer; display: flex; align-items: center; }
@@ -30,12 +45,30 @@
         .alert-card { background: white; border-radius: 10px; padding: 15px; margin-bottom: 10px; display: flex; justify-content: space-between; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
         #finalizeBtn { width: 100%; padding: 18px; background: #28a745; color: white; border: none; border-radius: 10px; font-size: 1.1rem; font-weight: bold; margin-top: 15px; cursor: pointer; }
         #finalizeBtn:disabled { background: #ccc; cursor: default; }
+        /* [28주차] 폐기 이력 대시보드 카드 및 툴바 */
+        .logs-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-bottom: 18px; }
+        .logs-card { background: white; border-radius: 10px; padding: 16px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); border-left: 5px solid #dc3545; }
+        .logs-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; background: white; padding: 12px; border-radius: 10px; margin-bottom: 14px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
+        .logs-filter-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; }
+        .table-wrap { width: 100%; overflow-x: auto; background: white; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
+        /* [28주차] 일~토 주별 달력 선택 하이라이트 스타일 (주차 번호 열 제거) */
+        .flatpickr-day.week-selected-day { background: #007bff !important; color: white !important; border-color: #007bff !important; border-radius: 0 !important; font-weight: bold; }
+        .flatpickr-day.week-selected-start { border-top-left-radius: 8px !important; border-bottom-left-radius: 8px !important; }
+        .flatpickr-day.week-selected-end { border-top-right-radius: 8px !important; border-bottom-right-radius: 8px !important; }
+        .flatpickr-day.week-hover-day:not(.week-selected-day) { background: #e7f1ff !important; color: #0056b3 !important; border-color: #e7f1ff !important; border-radius: 0 !important; }
     </style>
 </head>
 <body>
-    <header style="justify-content: space-between;">
-        <button class="menu-toggle" onclick="toggleSidebar()">☰</button>
-        <div style="display:flex; align-items:center;"><div style="margin-left:10px; font-weight:bold;">🏪 FF POS 관리</div><span id="headerStoreBadge" style="margin-left:10px; background:#e7f1ff; color:#0066cc; padding:5px 12px; border-radius:20px; font-weight:bold; font-size:0.9rem; border:1px solid #b6d4fe;">📍 매장 확인 중...</span></div><div style="margin-left:auto; display:flex; align-items:center; gap:8px;"><button id="notiBtn" onclick="toggleNotifications()" style="background:#6c757d; color:white; border:none; padding:6px 12px; border-radius:8px; font-size:0.85rem; font-weight:bold; cursor:pointer; transition:0.2s;">🔕 알림 꺼짐</button><button onclick="logoutStore()" style="background:#f1f3f5; color:#555; border:1px solid #ddd; padding:6px 12px; border-radius:8px; font-size:0.85rem; font-weight:bold; cursor:pointer;">로그아웃</button></div>
+    <header>
+        <div class="header-left">
+            <button class="menu-toggle" onclick="toggleSidebar()">☰</button>
+            <div class="header-title">🏪 FF POS</div>
+            <span id="headerStoreBadge" class="header-store-badge">📍 매장 확인 중</span>
+        </div>
+        <div class="header-actions">
+            <button id="notiBtn" class="header-btn" onclick="toggleNotifications()" style="background:#6c757d; color:white;">🔕 알림 꺼짐</button>
+            <button class="header-btn logout" onclick="logoutStore()">로그아웃</button>
+        </div>
     </header>
 
     <div id="sidebar" class="sidebar">
@@ -44,6 +77,7 @@
         <button id="inventoryModeBtn" class="sidebar-item" onclick="setMode('inventory')">📋 전체 재고 현황</button>
         <button id="saleModeBtn" class="sidebar-item" onclick="setMode('sale')">💰 상품 판매 (POS)</button>
         <button id="alertModeBtn" class="sidebar-item" onclick="setMode('alert')">⏰ 폐기 상품 확인</button>
+        <button id="logsModeBtn" class="sidebar-item" onclick="setMode('logs')">🗑️ 폐기 이력 조회</button>
         <button id="analysisModeBtn" class="sidebar-item" onclick="setMode('analysis')">📊 판매 실적 리포트</button>
     </div>
 
@@ -62,11 +96,21 @@
         </div>
 
         <div id="inventorySection" class="page-section">
-            <h3 style="text-align: center; color: #28a745;">📦 현재 매장 재고 목록</h3>
-            <table>
-                <thead><tr><th>상품명</th><th>유통기한</th><th>수량</th></tr></thead>
-                <tbody id="inventoryList"></tbody>
-            </table>
+            <h3 style="text-align: center; color: #28a745;">📦 현재 매장 재고 목록 (실시간 마감할인 연동)</h3>
+            <div class="table-wrap">
+                <table style="margin-top: 0;">
+                    <thead>
+                        <tr>
+                            <th>상품명</th>
+                            <th>유통기한</th>
+                            <th>수량</th>
+                            <th>판매가</th>
+                            <th>할인 상태</th>
+                        </tr>
+                    </thead>
+                    <tbody id="inventoryList"></tbody>
+                </table>
+            </div>
         </div>
 
         <div id="alertSectionPage" class="page-section">
@@ -74,8 +118,57 @@
             <div id="alertListPage"></div>
         </div>
 
+        <!-- [28주차] 폐기 이력(disposal_logs) 전용 조회 대시보드 -->
+        <div id="logsSection" class="page-section">
+            <h3 style="text-align: center; color: #dc3545;">🗑️ 폐기 이력 조회 (영구 보존 로그)</h3>
+
+            <div class="logs-summary-grid">
+                <div class="logs-card" style="border-left-color: #dc3545;">
+                    <div style="font-size: 0.85rem; color: #777; margin-bottom: 6px;">조회 조건 총 폐기 건수</div>
+                    <div id="logsTotalCount" style="font-size: 1.6rem; font-weight: bold; color: #dc3545;">0건</div>
+                </div>
+                <div class="logs-card" style="border-left-color: #fd7e14;">
+                    <div style="font-size: 0.85rem; color: #777; margin-bottom: 6px;">최다 폐기 품목 TOP 3</div>
+                    <div id="logsTopItems" style="font-size: 0.9rem; color: #333; line-height: 1.5;">데이터 없음</div>
+                </div>
+            </div>
+
+            <div class="logs-toolbar">
+                <div class="logs-filter-group">
+                    <select id="logsPeriod" onchange="onLogsPeriodChange()" style="padding: 8px 10px; border-radius: 6px; border: 1px solid #ccc; font-size: 0.92rem; font-weight: bold;">
+                        <option value="all">📆 전체 기간</option>
+                        <option value="daily">📅 일별 조회</option>
+                        <option value="weekly">🗓️ 주별 조회</option>
+                        <option value="monthly">📆 월별 조회</option>
+                    </select>
+                    <input type="date" id="logsDateInput" value="2026-10-15" onchange="updateDisposalLogs()" style="display: none; padding: 7px 10px; border-radius: 6px; border: 1px solid #007bff; font-size: 0.92rem;">
+                    <input type="text" id="logsWeekInput" readonly value="2026-10-11 ~ 2026-10-17" placeholder="주간 선택 (일~토)" style="display: none; padding: 7px 10px; border-radius: 6px; border: 1px solid #007bff; font-size: 0.92rem; width: 205px; text-align: center; cursor: pointer; background: white; font-weight: bold; color: #0056b3;">
+                    <input type="month" id="logsMonthInput" value="2026-10" onchange="updateDisposalLogs()" style="display: none; padding: 7px 10px; border-radius: 6px; border: 1px solid #007bff; font-size: 0.92rem;">
+                    <input type="text" id="logsSearch" placeholder="상품명 또는 바코드 검색..." onkeydown="if(event.key==='Enter') updateDisposalLogs()" style="padding: 8px 10px; border-radius: 6px; border: 1px solid #ccc; font-size: 0.92rem; min-width: 160px; flex: 1;">
+                    <button onclick="updateDisposalLogs()" style="padding: 8px 14px; background: #007bff; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">🔍 검색</button>
+                </div>
+                <button onclick="exportLogsCSV()" style="padding: 8px 14px; background: #1e7e34; color: white; border: none; border-radius: 6px; font-size: 0.9rem; font-weight: bold; cursor: pointer; white-space: nowrap;">
+                    📥 폐기 이력 CSV 다운로드
+                </button>
+            </div>
+
+            <div class="table-wrap">
+                <table style="margin-top: 0;">
+                    <thead>
+                        <tr>
+                            <th style="width: 60px;">번호</th>
+                            <th>폐기 일시</th>
+                            <th>상품명</th>
+                            <th>바코드</th>
+                        </tr>
+                    </thead>
+                    <tbody id="logsList"></tbody>
+                </table>
+            </div>
+        </div>
+
         <div id="analysisSection" class="page-section">
-            <h3 style="text-align: center; color: #007bff;">📊 일일 실적 및 AI 발주 추천</h3>
+            <h3 style="text-align: center; color: #007bff;">📊 매장 실적 통계 및 AI 발주 추천</h3>
             
             <!-- 스마트 발주 추천/경고 영역 -->
             <div id="recommendationAlerts" style="margin-bottom: 20px;"></div>
@@ -123,9 +216,9 @@
                 📅 날짜 선택: <input type="text" id="analysisDate" style="padding: 8px; border-radius: 5px; border: 1px solid #ccc; font-size: 1rem; width: 150px; text-align: center;">
             </div>
 
-            <!-- 당일 총 매출액 카드 -->
+            <!-- 선택 기간 총 매출액 카드 -->
             <div style="background: white; border-radius: 10px; padding: 15px; margin-bottom: 20px; text-align: center; box-shadow: 0 2px 5px rgba(0,0,0,0.05); border-left: 5px solid #007bff;">
-                <div style="font-size: 0.9rem; color: #777;">당일 총 매출액 (할인 적용가)</div>
+                <div style="font-size: 0.9rem; color: #777;">선택 기간 총 매출액 (할인 적용가)</div>
                 <div id="totalRevenueDisplay" style="font-size: 1.5rem; font-weight: bold; color: #28a745; margin-top: 5px;">0원</div>
             </div>
 
@@ -137,7 +230,12 @@
                 <canvas id="pieChart"></canvas>
             </div>
 
-            <h4 style="text-align: center; color: #555;">상세 데이터</h4>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 10px;">
+                <h4 style="margin: 0; color: #555;">📋 품목별 상세 데이터 및 발주 권고</h4>
+                <button id="exportCsvBtn" onclick="exportAnalysisCSV()" style="padding: 9px 16px; background: #1e7e34; color: white; border: none; border-radius: 8px; font-size: 0.9rem; font-weight: bold; cursor: pointer; box-shadow: 0 2px 5px rgba(0,0,0,0.1);">
+                    📥 엑셀(CSV) 리포트 다운로드
+                </button>
+            </div>
             <table>
                 <thead><tr id="analysisTableHead"><th>상품명</th><th>총 입고</th><th>판매</th><th>폐기</th><th>판매율</th><th>매출액</th><th>차기 발주 권고</th></tr></thead>
                 <tbody id="analysisList"></tbody>
